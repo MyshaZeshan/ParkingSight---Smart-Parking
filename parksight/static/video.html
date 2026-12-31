@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ParkSight video</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 960px; padding: 12px 16px 32px; font: 16px system-ui, sans-serif; background: #f3f5f7; color: #17324a; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
+  h1 { margin: 0; font-size: 22px; }
+  a { color: #0b57a4; }
+  nav a { margin-left: 12px; }
+  nav a:first-child { margin-left: 0; }
+  [hidden] { display: none !important; }
+  #note { margin: 8px 0; padding: 8px 10px; border-radius: 6px; background: #ffe9b8; color: #4d3500; }
+  #stage { position: relative; }
+  video { display: block; width: 100%; border-radius: 8px; background: #000; }
+  #over { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #mapbox { overflow-x: auto; margin-top: 12px; border-radius: 8px; background: #3f4a54; }
+  #map { display: block; width: 100%; min-width: 720px; }
+  #map .free { fill: #12864a; }
+  #map .taken { fill: #a8322d; }
+  #map text { font-size: 14px; stroke-width: 0; }
+  #map line { stroke: #707d88; stroke-width: 34; stroke-linecap: round; }
+  .unwatched { fill: none; stroke: #9aa5ae; stroke-dasharray: 4 4; }
+  .arrow { fill: #fff; stroke: #17324a; stroke-width: 2.5; pointer-events: none; }
+  .slot { stroke: #fff; cursor: pointer; }
+  .free { fill: #12a15099; }
+  .taken { fill: #c9302a80; }
+  .reserved, #map .reserved { fill: #f2c230; }
+  #over .reserved { fill: #f2c230b3; }
+  #map .reserved + text { fill: #17324a; }
+  .chosen { stroke: #ffd83d; }
+  .reserved.chosen { stroke: #fff; }
+  button.plain { background: #dde4ea; color: #17324a; }
+  .car { fill: none; stroke: #6ec6ff; pointer-events: none; }
+  .path { fill: none; stroke: #ffd83d; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+  text { fill: #fff; font-weight: 700; font-family: system-ui, sans-serif; text-anchor: middle; dominant-baseline: central; paint-order: stroke; stroke: #000a; pointer-events: none; }
+  button { padding: 12px 16px; margin: 10px 8px 0 0; border: 0; border-radius: 8px; background: #17324a; color: #fff; font: inherit; font-weight: 600; }
+  input { width: 100%; margin: 10px 0 0; }
+  #tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0; }
+  .tile { background: #fff; border-radius: 8px; padding: 12px; }
+  .tile strong { display: block; font-size: 22px; margin: 2px 0; }
+  .muted { color: #566472; font-size: 14px; }
+</style>
+</head>
+<body>
+<header><h1>Our video</h1><nav><a href="/">Slot map</a><a href="/dashboard">Dashboard</a></nav></header>
+<p id="note" role="status">Loading...</p>
+<main hidden>
+  <div id="stage"><video id="video" src="/video.mp4" muted playsinline preload="auto"></video><svg id="over"></svg></div>
+  <input id="seek" type="range" min="0" step="0.1" value="0" aria-label="Position in the video">
+  <button id="play">Play</button><button id="nearest">Take me to the nearest free slot</button><button id="reserve" hidden></button><button id="cancel" class="plain" hidden>Cancel my reservation</button>
+  <p id="held" hidden></p>
+  <div aria-live="polite"><strong id="title"></strong><ol id="steps"></ol></div>
+  <div id="mapbox" hidden><svg id="map" role="group" aria-label="Parking map"></svg></div>
+  <p class="muted" id="hint" hidden>Green is free, red is taken, yellow is reserved. Tap a green slot for directions. Dashed slots are not watched. The arrow shows the planned route from the entrance, not a live position. The drawing is not to scale.</p>
+  <div id="tiles"></div>
+  <p class="muted" id="limits"></p>
+</main>
+<script src="/static/user.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const make = (tag, attrs, parent) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  parent.append(el);
+  return el;
+};
+const span = s => s < 60 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+const average = list => list.length ? list.reduce((a, b) => a + b, 0) / list.length : null;
+let report, routes, views = [], taken = {}, reserved = new Set(), parked = new Set(), mine = null, trip = null, arriving = 0, chosen = null, boxes, message = "", moving = 0;
+
+const tiles = {};
+function tile(key, name) {
+  const el = document.createElement("div");
+  el.className = "tile";
+  const parts = ["span", "strong", "span"].map(tag => el.appendChild(document.createElement(tag)));
+  parts[0].textContent = name;
+  parts[0].className = parts[2].className = "muted";
+  $("tiles").append(el);
+  tiles[key] = (value, note = "") => { parts[1].textContent = value; parts[2].textContent = note; };
+}
+
+// Draw the route and move an arrow along it, on the video and on the map. With a
+// reservation it drives there once, and then the slot counts as parked.
+function drive() {
+  cancelAnimationFrame(moving);
+  for (const view of views) {
+    const route = view.routes[chosen];
+    view.path.setAttribute("points", route ? route.points.map(p => p.join(",")).join(" ") : "");
+    view.arrow.setAttribute("visibility", route ? "visible" : "hidden");
+    view.length = route ? view.path.getTotalLength() : 0;
+  }
+  clearTimeout(arriving);
+  if (!routes[chosen]) { trip = null; return; }
+  const place = part => {
+    for (const { path, arrow, length, size } of views) {
+      const spot = d => path.getPointAtLength(Math.min(length, Math.max(0, d)));
+      const p = spot(length * part), a = spot(length * part - 3), b = spot(length * part + 3);
+      const angle = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI + 90;
+      arrow.setAttribute("transform", `translate(${p.x},${p.y}) rotate(${angle}) scale(${size})`);
+    }
+  };
+  place(0);
+  if (mine?.slot === chosen) {
+    if (mine.parked) return place(1);
+    if (trip?.slot !== chosen) trip = { slot: chosen, start: performance.now() };
+    const { start } = trip;
+    arriving = setTimeout(arrive, Math.max(0, start + TRIP - performance.now()));
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const step = now => {
+      const part = Math.min(1, Math.max(0, now - start) / TRIP);
+      place(part);
+      if (part < 1) moving = requestAnimationFrame(step);
+    };
+    moving = requestAnimationFrame(step);
+    return;
+  }
+  trip = null;
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const start = performance.now(), travel = 5000, stop = 1500;
+  const step = now => {
+    place(Math.min(1, Math.max(0, now - start) % (travel + stop) / travel));
+    moving = requestAnimationFrame(step);
+  };
+  moving = requestAnimationFrame(step);
+}
+
+// Slots, route and arrow on one svg. Used for the video and for the map.
+function addView(svg, lot, itsRoutes, line, size, label) {
+  const shapes = {};
+  svg.setAttribute("viewBox", `0 0 ${lot.width} ${lot.height}`);
+  for (const s of lot.slots) {
+    const box = make("polygon", { points: s.points.map(p => p.join(",")).join(" "), "stroke-width": line, tabindex: 0, role: "button" }, svg);
+    const pick = () => {
+      if (!open(s.id) || !routes[s.id]) return;
+      if (mine && mine.slot !== s.id) message = mine.parked ? `You are parked in ${mine.slot}. Press "I have left" first.` : `You have reserved ${mine.slot}. Cancel it first to choose another slot.`;
+      else choose(s.id);
+      show();
+    };
+    box.addEventListener("click", pick);
+    box.addEventListener("keydown", e => { if (e.key === "Enter") pick(); });
+    shapes[s.id] = box;
+    make("text", { x: s.centre[0], y: s.centre[1], ...label }, svg).textContent = s.id;
+  }
+  if (svg === $("over")) boxes = make("g", {}, svg);
+  const path = make("polyline", { class: "path", "stroke-width": line * 3.5 }, svg);
+  const arrow = make("path", { class: "arrow", d: "M0,-15 L11,12 L0,6 L-11,12 Z", visibility: "hidden" }, svg);
+  views.push({ shapes, routes: itsRoutes, path, arrow, size, length: 0 });
+}
+
+// On a phone the map is wider than the screen, so bring one place into view.
+function lookAt(x) {
+  const box = $("mapbox");
+  if (report.plan) box.scrollLeft = x / report.plan.width * box.scrollWidth - box.clientWidth / 2;
+}
+
+function choose(slot, why = "") {
+  chosen = slot;
+  message = why;
+  const route = routes[slot];
+  drive();
+  if (report.plan_routes && route) lookAt(route.points.at(-1)[0]);
+  $("title").textContent = route ? `Directions to ${slot}` : "";
+  $("steps").replaceChildren(...(route ? route.steps : []).map(text => {
+    const li = document.createElement("li");
+    li.textContent = text;
+    return li;
+  }));
+}
+
+const open = id => !taken[id] && !reserved.has(id) && !parked.has(id);
+
+async function reserve() {
+  changes++;
+  const slot = chosen, reply = await ask("/api/reserve?place=video", { method: "POST", body: JSON.stringify({ slot }) });
+  if (reply.ok) { mine = await reply.json(); changes++; message = ""; drive(); }
+  else { await sync(); nearest(`${slot} is no longer available. New slot chosen.`); }
+  show();
+}
+
+async function arrive() {
+  if (!mine || mine.parked) return;
+  changes++;
+  const reply = await ask("/api/arrive?place=video", { method: "POST" });
+  changes++;
+  if (reply.ok && mine) { mine = { ...mine, parked: true }; message = `You have arrived at slot ${mine.slot}.`; drive(); }
+  show();
+}
+
+async function cancel(why) {
+  const old = mine;
+  why ??= old?.parked ? `Slot ${old.slot} is free again.` : "Your reservation is cancelled.";
+  changes++;
+  mine = null;
+  message = why;
+  drive();
+  if (!(await ask("/api/reserve?place=video", { method: "DELETE" })).ok) mine = old;
+  changes++;
+  show();
+}
+
+// Ask the server which slots other people have reserved.
+let changes = 0;
+async function sync() {
+  const before = changes, had = mine;
+  try {
+    const data = await (await ask("/api/reservations?place=video")).json();
+    if (before !== changes || had !== mine) return;  // something changed while we were asking
+    reserved = new Set(data.reserved);
+    parked = new Set(data.parked);
+    mine = data.mine;
+    if (had && !mine) { message = `Your time ran out, so ${had.slot} is no longer reserved for you.`; drive(); }
+  } catch { /* the next try is in a second */ }
+}
+
+function nearest(why = "") {
+  const free = Object.keys(routes).filter(open)
+    .sort((a, b) => routes[a].distance - routes[b].distance);
+  if (free.length) choose(free[0], why); else choose(null, "The car park is full.");
+}
+
+// Last item of a time-ordered list at or before t.
+function at(list, t) {
+  let low = 0, high = list.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (list[middle][0] <= t) low = middle; else high = middle - 1;
+  }
+  return list[low];
+}
+
+function show() {
+  const t = $("video").currentTime, past = report.events.filter(e => e.t <= t + 0.05);
+  const kind = k => past.filter(e => e.kind === k);
+  taken = Object.fromEntries(report.lot.slots.map(s => [s.id, false]));
+  for (const e of past) {
+    if (e.kind === "parked" || e.kind === "already_parked") taken[e.slot] = true;
+    if (e.kind === "left_slot") taken[e.slot] = false;
+  }
+  const empty = Object.keys(taken).filter(id => !taken[id]);
+  const free = empty.filter(id => open(id) && mine?.slot !== id).length;
+  const held = empty.filter(id => reserved.has(id) || (mine?.slot === id && !mine.parked)).length;
+  if (free && message === "The car park is full.") message = "";
+  if (mine?.parked && taken[mine.slot]) {
+    const old = mine.slot;
+    choose(null);
+    cancel(`The video now shows a car in ${old}.`);
+  } else if (mine && taken[mine.slot]) {
+    const old = mine.slot;
+    nearest();
+    cancel(`A car parked in ${old}, so your reservation ended.` + (chosen ? ` If it was not you, go to ${chosen}.` : ""));
+  } else if (mine && chosen !== mine.slot) choose(mine.slot);  // also after reloading the page
+  else if (chosen && taken[chosen]) nearest(`${chosen} was just taken. New slot chosen.`);
+  else if (chosen && !open(chosen)) nearest(`${chosen} was just reserved by someone else. New slot chosen.`);
+  $("nearest").hidden = !!mine;
+  $("reserve").hidden = !chosen || !!mine;
+  $("reserve").textContent = `Reserve slot ${chosen}`;
+  $("cancel").textContent = mine?.parked ? "I have left" : "Cancel my reservation";
+  $("cancel").hidden = $("held").hidden = !mine;
+  if (mine) $("held").textContent = heldText(mine);
+  for (const { shapes } of views) for (const id in shapes) {
+    const own = mine?.slot === id, look = taken[id] || parked.has(id) || (own && mine.parked) ? "taken" : own || reserved.has(id) ? "reserved" : "free";
+    shapes[id].setAttribute("class", `slot ${look}${id === chosen ? " chosen" : ""}`);
+    shapes[id].setAttribute("aria-label", `Slot ${id}, ${own ? (mine.parked ? "you are parked here" : "reserved by you") : look}`);
+  }
+  const unit = report.lot.width / 400;
+  boxes.replaceChildren();
+  for (const [id, x1, y1, x2, y2] of at(report.frames, t)[1]) {
+    make("rect", { class: "car", x: x1, y: y1, width: x2 - x1, height: y2 - y1, "stroke-width": unit * 0.7 }, boxes);
+  }
+  const search = kind("parked").filter(e => "search" in e).map(e => e.search);
+  const stays = kind("left_slot").filter(e => "stay" in e).map(e => e.stay);
+  const gone = kind("left_without_parking"), visits = [...gone, ...kind("left_after_parking")].map(e => e.visit);
+  const so = report.traffic.filter(x => x[0] <= t).map(x => x[1]);
+  const timed = (list, name) => list.length ? [span(average(list)), `average of ${list.length} ${name}`] : ["no data yet"];
+  tiles.free(`${free} of ${report.lot.slots.length}`, held ? `slots, ${held} reserved` : "slots");
+  tiles.entered(kind("entered").length, "cars seen entering");
+  tiles.search(...timed(search, "cars"));
+  tiles.stay(...timed(stays, "complete stays"));
+  tiles.visit(...timed(visits, "cars"));
+  tiles.lost(gone.length, "entered, then left");
+  tiles.traffic(at(report.traffic, t)[1], `most at once so far: ${so.length ? Math.max(...so) : 0}`);
+  const note = "Recorded video. The cars were tracked in advance with YOLO and ByteTrack. " + message;
+  if ($("note").textContent !== note) $("note").textContent = note;
+  if (document.activeElement !== $("seek") || !$("video").paused) $("seek").value = t;
+  $("play").textContent = $("video").paused ? "Play" : "Pause";
+}
+
+(async () => {
+  const reply = await fetch("/api/video");
+  report = await reply.json();
+  if (!reply.ok) { $("note").textContent = report.problem; return; }
+  const { lot } = report, unit = lot.width / 400;
+  routes = report.plan_routes || report.routes;  // decides the nearest slot and the steps
+  addView($("over"), lot, report.routes, unit * 0.7, 2, { "font-size": unit * 5, "stroke-width": unit * 0.6 });
+  if (report.plan) {
+    const map = $("map"), { plan } = report;
+    for (const [a, b] of plan.edges) {
+      const [p, q] = [plan.nodes[a], plan.nodes[b]];
+      make("line", { x1: p[0], y1: p[1], x2: q[0], y2: q[1] }, map);
+    }
+    for (const points of plan.unwatched || []) make("polygon", { class: "unwatched", points: points.map(p => p.join(",")).join(" ") }, map);
+    addView(map, plan, report.plan_routes, 2, 1, {});
+    const [x, y] = plan.nodes[plan.entrance];
+    make("text", { x, y }, map).textContent = "IN";
+    $("mapbox").hidden = $("hint").hidden = false;
+  }
+  for (const [key, name] of [["free", "Free now"], ["entered", "Cars entered"], ["search", "Search time"], ["stay", "Parking time"],
+    ["visit", "Visit time"], ["lost", "Left without parking"], ["traffic", "Cars driving now"]]) tile(key, name);
+  $("limits").textContent = `These are estimates. ${report.lost_cars} cars entered but the tracker lost them, so they are not in the search, visit or "left without parking" numbers. Cars parked before the video began have no parking time.`;
+  $("seek").max = report.frames.at(-1)[0];
+  $("seek").addEventListener("input", () => { $("video").currentTime = $("seek").value; });
+  $("play").addEventListener("click", () => $("video").paused ? $("video").play() : $("video").pause());
+  $("nearest").addEventListener("click", () => { nearest(); show(); });
+  $("reserve").addEventListener("click", reserve);
+  $("cancel").addEventListener("click", () => cancel());
+  document.querySelector("main").hidden = false;
+  await sync();
+  if (report.plan) lookAt(report.plan.nodes[report.plan.entrance][0]);
+  show();
+  setInterval(show, 100);
+  setInterval(sync, 1000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1 @@
+{"version":"0.0.1","configurations":[{"name":"parksight-check","runtimeExecutable":"parksight/.venv/Scripts/python.exe","runtimeArgs":["parksight/app.py","--port","5002"],"port":5002}]}

@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ParkSight</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 760px; padding: 12px 16px 24px; font: 16px system-ui, sans-serif; background: #f3f5f7; color: #17324a; }
+  h1 { margin: 0; font-size: 22px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; }
+  #notice { margin: 8px 0; padding: 8px 10px; border-radius: 6px; background: #ffe9b8; color: #4d3500; }
+  #notice:empty { display: none; }
+  button { width: 100%; padding: 14px; margin: 8px 0; border: 0; border-radius: 8px; background: #17324a; color: #fff; font: inherit; font-weight: 600; }
+  button.plain { background: #dde4ea; color: #17324a; }
+  [hidden] { display: none !important; }
+  #map { width: 100%; max-height: 75vh; display: block; background: #3f4a54; border-radius: 8px; }
+  .slot { stroke: #fff; stroke-width: 2; }
+  .free { fill: #12a150cc; cursor: pointer; }
+  .taken { fill: #c9302ab3; }
+  .plan .free { fill: #12864a; }
+  .plan .taken { fill: #a8322d; }
+  .reserved, .plan .reserved { fill: #f2c230; }
+  .plan .reserved + text { fill: #17324a; }
+  .chosen { stroke: #ffd83d; stroke-width: 5; }
+  text { fill: #fff; font: 700 26px system-ui, sans-serif; text-anchor: middle; paint-order: stroke; stroke: #0009; stroke-width: 5px; dominant-baseline: central; pointer-events: none; }
+  .plan text { font-size: 17px; stroke-width: 0; }
+  #lane line { stroke: #ffffff59; stroke-width: 10; stroke-linecap: round; }
+  .plan #lane line { stroke: #707d88; stroke-width: 38; }
+  #path { fill: none; stroke: #ffd83d; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+  .plan #path { stroke-width: 7; }
+  .reserved.chosen { stroke: #fff; }
+  #arrow { fill: #fff; stroke: #17324a; stroke-width: 2.5; pointer-events: none; }
+  ol { padding-left: 24px; }
+  li { margin: 4px 0; }
+  #stats { font-size: 14px; }
+</style>
+</head>
+<body>
+<header><h1>ParkSight</h1><strong id="count"></strong></header>
+<div id="notice" role="status"></div>
+<button id="nearest">Take me to the nearest free slot</button>
+<button id="reserve" hidden></button>
+<p id="held" hidden></p>
+<button id="cancel" class="plain" hidden>Cancel my reservation</button>
+<svg id="map" role="group" aria-label="Parking map"></svg>
+<p>Green is free, red is taken, yellow is reserved. Tap a green slot for directions from the entrance.</p>
+<div aria-live="polite"><strong id="title"></strong><ol id="steps"></ol></div>
+<p id="hint" hidden>The arrow shows the planned route, not your live position. The drawing is not to scale.</p>
+<button id="view" class="plain" hidden>Show camera photo</button>
+<p id="stats"></p>
+<p><a href="/dashboard">Open the dashboard</a> &nbsp; <a href="/video">Our video</a></p>
+<script src="/static/user.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const make = (tag, attrs, parent) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  parent.append(el);
+  return el;
+};
+let shapes = {}, lots = {}, view = "photo", paths = null, moving = 0, arriving = 0;
+let slots = {}, reserved = new Set(), parked = new Set(), mine = null, trip = null, changes = 0, chosen = null, message = "", busy = false, shown = null;
+
+const open = id => slots[id] === false && !reserved.has(id) && !parked.has(id);
+
+function pick(id) {
+  if (!open(id)) return;
+  if (mine && mine.slot !== id) { message = mine.parked ? `You are parked in ${mine.slot}. Press "I have left" first.` : `You have reserved ${mine.slot}. Cancel it first to choose another slot.`; refresh(); }
+  else go(id);
+}
+
+function draw() {
+  const map = $("map"), lot = lots[view];
+  cancelAnimationFrame(moving);
+  map.replaceChildren();
+  map.setAttribute("class", view);
+  shapes = {};
+  shown = null;
+  // Show only the part of the photo with slots and lanes, so slots are bigger.
+  const all = [...lot.slots.flatMap(s => s.points), ...Object.values(lot.nodes)];
+  const xs = all.map(p => p[0]), ys = all.map(p => p[1]), pad = 25;
+  const left = Math.max(0, Math.min(...xs) - pad), top = Math.max(0, Math.min(...ys) - pad);
+  map.setAttribute("viewBox", [left, top, Math.min(lot.width, Math.max(...xs) + pad) - left,
+    Math.min(lot.height, Math.max(...ys) + pad) - top].join(" "));
+  if (view === "photo") make("image", { id: "photo", width: lot.width, height: lot.height, preserveAspectRatio: "none" }, map);
+  const lane = make("g", { id: "lane" }, map);
+  for (const [a, b] of lot.edges) {
+    const [p, q] = [lot.nodes[a], lot.nodes[b]];
+    make("line", { x1: p[0], y1: p[1], x2: q[0], y2: q[1] }, lane);
+  }
+  for (const s of lot.slots) {
+    const box = make("polygon", { points: s.points.map(p => p.join(",")).join(" ") }, map);
+    box.addEventListener("click", () => pick(s.id));
+    box.addEventListener("keydown", e => {
+      if (e.key === "Enter") pick(s.id);
+    });
+    shapes[s.id] = box;
+    make("text", { x: s.centre[0], y: s.centre[1] }, map).textContent = s.id;
+  }
+  const [x, y] = lot.nodes[lot.entrance];
+  make("text", { x, y }, map).textContent = "IN";
+  make("polyline", { id: "path" }, map);
+  const size = view === "plan" ? 1 : 1.6;
+  make("path", { id: "arrow", d: "M0,-15 L11,12 L0,6 L-11,12 Z", "data-size": size, visibility: "hidden" }, map);
+  $("view").textContent = view === "plan" ? "Show camera photo" : "Show drawn map";
+  drive();
+  paint();
+}
+
+// Draw the route and move the arrow along it. It repeats after a short stop.
+// With a reservation it drives there once, and then the slot counts as parked.
+function drive() {
+  cancelAnimationFrame(moving);
+  const line = $("path"), arrow = $("arrow"), points = paths ? paths[view] : [];
+  line.setAttribute("points", points.map(p => p.join(",")).join(" "));
+  arrow.setAttribute("visibility", points.length ? "visible" : "hidden");
+  if (!points.length) { clearTimeout(arriving); trip = null; return; }
+  const length = line.getTotalLength(), size = arrow.dataset.size;
+  const place = at => {
+    const p = line.getPointAtLength(at);
+    const a = line.getPointAtLength(Math.max(0, at - 3)), b = line.getPointAtLength(Math.min(length, at + 3));
+    const angle = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI + 90;
+    arrow.setAttribute("transform", `translate(${p.x},${p.y}) rotate(${angle}) scale(${size})`);
+  };
+  clearTimeout(arriving);
+  if (mine?.slot === chosen) {
+    if (mine.parked) return place(length);
+    if (trip?.slot !== chosen) trip = { slot: chosen, start: performance.now() };
+    const { start } = trip;
+    arriving = setTimeout(arrive, Math.max(0, start + TRIP - performance.now()));
+    const step = now => {
+      const part = Math.min(1, Math.max(0, now - start) / TRIP);
+      place(length * part);
+      if (part < 1) moving = requestAnimationFrame(step);
+    };
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return place(0);
+    moving = requestAnimationFrame(step);
+    return;
+  }
+  trip = null;
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return place(0);
+  const start = performance.now(), travel = 5000, stop = 1500;
+  const step = now => {
+    place(length * Math.min(1, Math.max(0, now - start) % (travel + stop) / travel));
+    moving = requestAnimationFrame(step);
+  };
+  moving = requestAnimationFrame(step);
+}
+
+function paint() {
+  for (const id in shapes) {
+    const own = mine?.slot === id;
+    const look = slots[id] !== false || parked.has(id) || (own && mine.parked) ? "taken" : own || reserved.has(id) ? "reserved" : "free";
+    shapes[id].setAttribute("class", `slot ${look}${id === chosen ? " chosen" : ""}`);
+    shapes[id].setAttribute("tabindex", open(id) ? 0 : -1);
+    shapes[id].setAttribute("role", "button");
+    shapes[id].setAttribute("aria-label", `Slot ${id}, ${own ? (mine.parked ? "you are parked here" : "reserved by you") : look}`);
+  }
+  $("cancel").hidden = $("held").hidden = !mine;
+  $("nearest").hidden = !!mine;
+  $("reserve").hidden = !chosen || !!mine;
+  $("cancel").textContent = mine?.parked ? "I have left" : "Cancel my reservation";
+  $("reserve").textContent = `Reserve slot ${chosen}`;
+  if (mine) $("held").textContent = heldText(mine);
+}
+
+async function go(slot, why = "") {
+  const reply = await ask("/api/route" + (slot ? `?slot=${encodeURIComponent(slot)}` : ""));
+  const data = await reply.json();
+  message = why;
+  if (!reply.ok) {
+    chosen = null;
+    message = data.error === "full" ? "The car park is full." : "That slot is not available. Pick another one.";
+    paths = null;
+    $("title").textContent = "";
+    $("steps").replaceChildren();
+  } else {
+    chosen = data.slot;
+    paths = data.paths;
+    $("title").textContent = `Directions to ${data.slot}`;
+    $("steps").replaceChildren(...data.steps.map(text => {
+      const li = document.createElement("li");
+      li.textContent = text;
+      return li;
+    }));
+  }
+  $("hint").hidden = !chosen;
+  drive();
+  paint();
+}
+
+const time = s => s == null ? "no data yet" : s < 60 ? `${Math.round(s)} s` : `${(s / 60).toFixed(1)} min`;
+
+async function reserve() {
+  changes++;
+  const slot = chosen, reply = await ask("/api/reserve", { method: "POST", body: JSON.stringify({ slot }) });
+  if (reply.ok) { mine = await reply.json(); changes++; message = ""; drive(); paint(); }
+  else await go(null, `${slot} is no longer available. New slot chosen.`);
+  refresh();
+}
+
+async function arrive() {
+  if (!mine || mine.parked) return;
+  changes++;
+  const reply = await ask("/api/arrive", { method: "POST" });
+  changes++;
+  if (reply.ok && mine) { mine = { ...mine, parked: true }; message = `You have arrived at slot ${mine.slot}.`; drive(); paint(); }
+  refresh();
+}
+
+function clearRoute() {
+  chosen = paths = null;
+  $("title").textContent = "";
+  $("steps").replaceChildren();
+  $("hint").hidden = true;
+  drive();
+}
+
+async function cancel() {
+  changes++;
+  const reply = await ask("/api/reserve", { method: "DELETE" });
+  if (reply.ok) { message = mine?.parked ? `Slot ${mine.slot} is free again.` : "Your reservation is cancelled."; mine = null; changes++; drive(); paint(); }
+  refresh();
+}
+
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  try {
+    const before = changes;
+    const data = await (await ask("/api/state")).json();
+    if (before !== changes) return;  // the user reserved or cancelled while we were asking
+    const had = mine;
+    slots = data.slots;
+    reserved = new Set(data.reserved);
+    parked = new Set(data.parked);
+    mine = data.mine;
+    const ids = Object.keys(slots), free = ids.filter(id => open(id) && mine?.slot !== id).length;
+    const held = reserved.size + (mine && !mine.parked ? 1 : 0);
+    $("count").textContent = `${free} of ${ids.length} free${held ? `, ${held} reserved` : ""}`;
+    if (free && message.endsWith("The car park is full.")) message = "";
+    if (mine && chosen !== mine.slot) await go(mine.slot);  // also after reloading the page
+    else if (had?.parked && !mine) {
+      message = `The camera now sees a car in ${had.slot}.`;
+      clearRoute();
+    } else if (chosen && slots[chosen] !== false) {
+      const old = chosen;
+      await go(null, `${old} was just taken. New slot chosen.`);
+      if (had) message = `A car parked in ${old}, so your reservation ended. ${chosen ? `If it was not you, go to ${chosen}.` : "The car park is full."}`;
+    } else if (chosen && !open(chosen)) await go(null, `${chosen} was just reserved by someone else. New slot chosen.`);
+    else if (had && !mine) {
+      message = `Your time ran out, so ${had.slot} is no longer reserved for you.`;
+      drive();
+    }
+    paint();
+    const notes = [];
+    if (data.source === "test") notes.push("TEST DATA: these cars are not real.");
+    const dated = data.camera_time && (data.source === "camera" || Date.now() / 1000 - data.camera_time > 86400);
+    if (data.source === "recording") notes.push("Simulated live feed: replaying a recording.");
+    if (dated) notes.push(`Camera time: ${new Date(data.camera_time * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}.`);
+    if (data.age > 60) notes.push("No recent update. The map may be out of date.");
+    if (message) notes.push(message);
+    const text = notes.join(" ");
+    if ($("notice").textContent !== text) $("notice").textContent = text;
+    const s = data.stats;
+    $("stats").textContent = `Average time parked: ${time(s.avg_duration)}.` + (data.source === "test"
+      ? ` Average search: ${time(s.avg_search)}. Left without parking: ${s.left_without_parking}.` : "");
+    if (view === "photo" && data.source !== "test" && data.camera_time !== shown) {
+      shown = data.camera_time;
+      $("photo").setAttribute("href", `/frame.jpg?${shown}`);
+    }
+  } catch {
+    $("notice").textContent = "Cannot reach the server. The map may be out of date.";
+  } finally {
+    busy = false;
+  }
+}
+
+$("nearest").addEventListener("click", () => go(null));
+$("reserve").addEventListener("click", reserve);
+$("cancel").addEventListener("click", cancel);
+$("view").addEventListener("click", () => { view = view === "plan" ? "photo" : "plan"; draw(); });
+addEventListener("load", async () => {
+  lots = await (await fetch("/api/lot")).json();
+  if (lots.plan) { view = "plan"; $("view").hidden = false; }
+  draw();
+  refresh();
+  setInterval(refresh, 1000);
+});
+</script>
+</body>
+</html>

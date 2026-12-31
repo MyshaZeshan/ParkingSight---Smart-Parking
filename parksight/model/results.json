@@ -1,0 +1,24 @@
+{
+  "camera": "UFPR04",
+  "test_slots": 6837,
+  "test_days": [
+    "2012-12-12",
+    "2012-12-19",
+    "2012-12-27",
+    "2012-12-26",
+    "2012-12-14",
+    "2012-12-07",
+    "2012-12-16"
+  ],
+  "accuracy": 0.9998537370191605,
+  "always_guess_common_class": 0.63960801521135,
+  "precision_occupied": 1.0,
+  "recall_occupied": 0.999771324033844,
+  "wrongly_shown_as_free": 1,
+  "wrongly_shown_as_taken": 0,
+  "accuracy_by_weather": {
+    "cloudy": 1.0,
+    "rainy": 1.0,
+    "sunny": 0.9997441800972116
+  }
+}
